@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { scanRequestSchema } from "@/lib/scanner/validation.server";
+import { scanRequestSchema, validateScanInput } from "@/lib/scanner/validation.server";
 
 const validSite = {
   mode: "site",
@@ -31,6 +31,30 @@ describe("scanRequestSchema", () => {
       "https://github.com/my-org/my_repo.name",
     ]) {
       expect(scanRequestSchema.safeParse({ ...validRepo, repoUrl }).success, repoUrl).toBe(true);
+    }
+  });
+
+  it("normalizes shorthand and scheme-less repo inputs", () => {
+    for (const repoUrl of [
+      "owner/repo",
+      "github.com/owner/repo",
+      "www.github.com/owner/repo",
+      "git@github.com:owner/repo.git",
+      "http://github.com/owner/repo",
+    ]) {
+      const parsed = scanRequestSchema.safeParse({ ...validRepo, repoUrl });
+      expect(parsed.success, repoUrl).toBe(true);
+      if (parsed.success) {
+        expect(parsed.data.repoUrl).toBe("https://github.com/owner/repo");
+      }
+    }
+  });
+
+  it("normalizes bare site hosts", () => {
+    const parsed = scanRequestSchema.safeParse({ ...validSite, siteUrl: "example.com" });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.siteUrl).toBe("https://example.com");
     }
   });
 
@@ -85,6 +109,8 @@ describe("scanRequestSchema", () => {
   it.each([
     "http://localhost",
     "http://localhost:3000",
+    "localhost:3000",
+    "127.0.0.1",
     "http://127.0.0.1",
     "http://169.254.169.254",
     "http://10.0.0.5",
@@ -95,7 +121,6 @@ describe("scanRequestSchema", () => {
     "file:///etc/passwd",
     "http://foo.local",
     "http://printer.internal",
-    "not-a-url",
     "",
   ])("rejects unsafe or invalid site URL: %s", (siteUrl) => {
     expect(scanRequestSchema.safeParse({ ...validSite, siteUrl }).success).toBe(false);
@@ -123,12 +148,10 @@ describe("scanRequestSchema", () => {
   it.each([
     "https://gitlab.com/owner/repo",
     "https://github.com/onlyowner",
-    "http://github.com/owner/repo",
     "https://github.com/owner/re po",
     "https://github.com//repo",
     "https://evilgithub.com/owner/repo",
     "https://github.com/owner",
-    "github.com/owner/repo",
   ])("rejects invalid repo URL: %s", (repoUrl) => {
     expect(scanRequestSchema.safeParse({ ...validRepo, repoUrl }).success).toBe(false);
   });
@@ -137,5 +160,79 @@ describe("scanRequestSchema", () => {
     expect(scanRequestSchema.safeParse({ ...validSite, mode: "everything" }).success).toBe(false);
     expect(scanRequestSchema.safeParse(null).success).toBe(false);
     expect(scanRequestSchema.safeParse("https://example.com").success).toBe(false);
+  });
+});
+
+describe("validateScanInput", () => {
+  it("returns normalized data on success", () => {
+    const result = validateScanInput({
+      mode: "both",
+      siteUrl: "example.com",
+      repoUrl: "owner/repo",
+      acceptedOwnership: true,
+    });
+    expect(result).toEqual({
+      ok: true,
+      data: {
+        mode: "both",
+        siteUrl: "https://example.com",
+        repoUrl: "https://github.com/owner/repo",
+        acceptedOwnership: true,
+      },
+    });
+  });
+
+  it("reports every problem at once", () => {
+    const result = validateScanInput({
+      mode: "both",
+      siteUrl: "http://localhost",
+      repoUrl: "https://gitlab.com/o/r",
+      acceptedOwnership: false,
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.fields.siteUrl).toBe("blocked_host");
+      expect(result.fields.repoUrl).toBe("repo_not_github");
+      expect(result.fields.ownership).toBe("ownership_required");
+    }
+  });
+
+  it("nulls the unused mode's URL and ignores it when empty", () => {
+    const result = validateScanInput({ ...validRepo, repoUrl: "owner/repo" });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.data.siteUrl).toBeNull();
+      expect(result.data.repoUrl).toBe("https://github.com/owner/repo");
+    }
+    // A present URL for the unused mode is a mode_mismatch form error.
+    const mismatch = validateScanInput({ ...validRepo, siteUrl: "https://x.com" });
+    expect(mismatch.ok).toBe(false);
+    if (!mismatch.ok) {
+      expect(mismatch.fields.form).toBe("mode_mismatch");
+    }
+  });
+
+  it("treats a whitespace-only unused field as absent", () => {
+    const result = validateScanInput({
+      mode: "repo",
+      siteUrl: "   ",
+      repoUrl: "vercel/next.js",
+      acceptedOwnership: true,
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.data.repoUrl).toBe("https://github.com/vercel/next.js");
+      expect(result.data.siteUrl).toBeNull();
+    }
+  });
+
+  it("rejects non-object bodies as bad_request", () => {
+    for (const body of [null, "x", 42, ["a"]]) {
+      const result = validateScanInput(body);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.fields).toEqual({ form: "bad_request" });
+      }
+    }
   });
 });

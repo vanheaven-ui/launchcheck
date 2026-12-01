@@ -1,5 +1,6 @@
 import { validateTargetUrl } from "@/lib/scanner/url-validation";
 import { registerSiteUrlValidator, type SiteUrlCheckResult } from "@/lib/scanner/validation";
+import { mapUrlValidationReason } from "@/lib/target-input";
 
 /**
  * Server-only entry point for scan validation. Registers the strict SSRF-aware
@@ -10,7 +11,7 @@ import { registerSiteUrlValidator, type SiteUrlCheckResult } from "@/lib/scanner
 registerSiteUrlValidator((input): SiteUrlCheckResult => {
   const result = validateTargetUrl(input);
   if (!result.ok) {
-    return { ok: false, message: result.message };
+    return { ok: false, code: mapUrlValidationReason(result.reason) };
   }
   return { ok: true };
 });
@@ -19,8 +20,13 @@ export {
   GITHUB_REPO_URL,
   hostnameFromUrl,
   parseGithubRepoUrl,
+  type ScanInputData,
   type ScanMode,
   type ScanRequest,
   scanModeSchema,
   scanRequestSchema,
+  type ValidateScanInputResult,
+  validateScanInput,
 } from "@/lib/scanner/validation";
+export type { ScanInputFields } from "@/lib/target-input";
+export { fieldErrorMessage } from "@/lib/target-input";

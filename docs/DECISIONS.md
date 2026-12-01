@@ -161,3 +161,14 @@
 | `repo.stripe.webhook`, `repo.api.noauth`, `repo.supabase.rls` are pure heuristics over fetched files — every finding says "possible" and confidence drops on ambiguous signals (local verify module, middleware, truncated/missing SQL) | SPEC 4.3: passive checks report potential issues only |
 | SQL files are not path-filtered in `repo.supabase.rls` | A `tests/`-style path filter would also skip real migrations like `20240101_sample_data.sql`; a possible follow-up is skipping only a `tests/` or `supabase/tests/` directory |
 - A backtick inside a `String.raw` template literal ends the literal; write it as `\x60` in regex character classes.
+
+## 2026-11-28 — Input normalization and field-level scan errors
+
+| Decision | Reason |
+|---|---|
+| `lib/target-input.ts` is isomorphic and owns normalization + `FieldErrorCode` copy; the strict SSRF check stays injected via `registerSiteUrlValidator` | The client form needs the same normalizers but cannot import `node:net` url-validation |
+| Site input without a scheme gets `https://`; `host:port` is treated as a host; scheme'd values pass through so strict validators still reject them; http(s) results are canonicalized (lowercase host, default port, lone "/" removed) | "example.com" and "https://example.com/" must dedupe to one scan; canonicalization never turns a blocked target into an allowed one |
+| Repo input accepts https/http, scheme-less github.com/www.github.com, `git@github.com:o/r`, and `owner/repo`; extra path segments survive only for known GitHub sections (tree, issues, ...); wrong hosts -> `repo_not_github`, malformed -> `repo_invalid` | SPEC asks for paste-friendly repo input without loosening `GITHUB_REPO_URL` |
+| `validateScanInput` reports all field errors at once and returns normalized URLs (null for the unused mode); mode-mismatch is a form-level `mode_mismatch` error | One submit should surface every problem; stored/deduped values are always the normalized spelling |
+| POST returns `{ error: "invalid_request", fields }` with `Cache-Control: no-store` and never echoes input; enqueue failure is 503 `enqueue_failed` + `Retry-After: 30` (row marked failed) | Calm, specific UX; no user input reflected in error bodies |
+- `buildScanPayload` (lib/scan-payload.ts) is the single place that blanks the unused mode's field; the form validates and sends the same object, so a stale react-hook-form value from an unmounted input can never trigger `mode_mismatch`. Server-side, a whitespace-only unused field counts as absent while real content still yields `mode_mismatch`.

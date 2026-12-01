@@ -394,6 +394,18 @@ Rules:
 - Use `loading.tsx`, `error.tsx`, `not-found.tsx`, and skeleton components that match final layout.
 - SEO: metadata API, Open Graph image, sitemap, robots.txt.
 
+### 11.11 Error handling and edge cases
+
+Principles: say what happened, say what to do next, never blame the user, never echo their input, and never expose internals (stack traces, raw error text, IPs, other users' data).
+
+- **Input normalization (client and server, same pure helper):** trim whitespace; a site address without a scheme gets `https://`; `host:port` is treated as a host; a repository may be entered as `github.com/owner/repo`, `owner/repo`, an `https://github.com/owner/repo/tree/...` style link, an ssh `git@github.com:owner/repo.git` address, with or without `.git` or a trailing slash. Normalization never turns a blocked target into an allowed one: the strict validators always run afterwards on the server, and the normalized value is what is stored and de-duplicated.
+- **Field errors:** `POST /api/scans` answers invalid input with HTTP 400 and `{ error: "invalid_request", fields: { siteUrl?, repoUrl?, ownership?, form? } }`, where each value is a short code from an allowlist (`required`, `invalid_url`, `too_long`, `blocked_scheme`, `credentials`, `blocked_port`, `blocked_host`, `app_host`, `repo_invalid`, `repo_not_github`, `ownership_required`, `mode_mismatch`, `bad_request`). The form maps codes to calm inline messages, sets `aria-invalid` and `aria-describedby`, and focuses the first invalid field. Input is never echoed. The form sends only the selected mode's address (the unused field is always `""`); a whitespace-only unused field counts as absent, while real content in it is `mode_mismatch`.
+- **Failure codes:** `scans.error` stores ONLY an allowlisted code, optionally with a numeric detail (`site_http_error:403`): `site_unreachable`, `site_timeout`, `site_http_error`, `site_blocked`, `site_redirect_loop`, `repo_not_found`, `repo_rate_limited`, `repo_unreachable`, `both_failed`, `enqueue_failed`, `internal_error`. `GET /api/scans/[id]` returns `failureCode` and `failureDetail` for failed scans (unknown values become `internal_error`) and never raw error text or URLs.
+- **Partial results:** in `both` mode, if one target cannot be read the scan completes with the other target's findings and an `info` finding with check id `site.scan.unavailable` or `repo.scan.unavailable` whose evidence is the failure code. The API returns these as `warnings: [{ target, code, detail? }]` and the completed page shows a calm notice. The scan fails only when every requested target failed (`both_failed`, or the single target's code).
+- **Slow scans:** the progress page shows a "taking longer than usual" hint after 90 seconds and offers a new scan after 5 minutes, based on the server `createdAt`; it never changes the database.
+- **Browser-bound results:** a scan link only works in the browser that started it; the not-found page says so.
+- **Retry:** the failed page offers "Edit and try again", which prefills the form from `sessionStorage` (client only, wrapped in try/catch).
+
 ---
 
 ## 12. Pricing (placeholder, configurable via env)

@@ -14,7 +14,7 @@ import {
 import {
   hostnameFromUrl,
   parseGithubRepoUrl,
-  scanRequestSchema,
+  validateScanInput,
 } from "@/lib/scanner/validation.server";
 
 // Node.js runtime is the default; `runtime` segment config is unavailable
@@ -25,6 +25,14 @@ const DEDUPE_WINDOW_MS = 60_000;
 
 function errorResponse(status: number, message: string, headers?: HeadersInit) {
   return NextResponse.json({ error: message }, { status, headers });
+}
+
+/** 400 contract: machine-readable field codes only, never the submitted values. */
+function invalidRequestResponse(fields: object) {
+  return NextResponse.json(
+    { error: "invalid_request", fields },
+    { status: 400, headers: { "Cache-Control": "no-store" } },
+  );
 }
 
 function readCookie(headers: Headers, name: string): string | null {
@@ -83,8 +91,8 @@ async function findReusableScan(
 /** Per-day rate-limit bucket keys: site hostname, or github.com/<owner>/<repo>. */
 function rateLimitTargets(data: {
   mode: "site" | "repo" | "both";
-  siteUrl?: string;
-  repoUrl?: string;
+  siteUrl?: string | null;
+  repoUrl?: string | null;
 }): string[] {
   const targets: string[] = [];
   if (data.mode !== "repo") {
@@ -130,25 +138,29 @@ export async function POST(request: Request) {
   try {
     body = await request.json();
   } catch {
-    return errorResponse(400, "Invalid request body.");
+    return invalidRequestResponse({ form: "bad_request" });
+  }
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    return invalidRequestResponse({ form: "bad_request" });
   }
 
-  const parsed = scanRequestSchema.safeParse(body);
-  if (!parsed.success) {
-    return errorResponse(400, "Invalid scan request.");
+  const result = validateScanInput(body);
+  if (!result.ok) {
+    return invalidRequestResponse(result.fields);
   }
-  const data = parsed.data;
+  const data = result.data;
 
   // Defensive: validation already guarantees this, but an unparseable repo
   // URL must never fall through to a shared bucket or a scan.
   if (data.mode !== "site" && data.repoUrl && !parseGithubRepoUrl(data.repoUrl)) {
-    return errorResponse(400, "Invalid scan request.");
+    return invalidRequestResponse({ form: "bad_request" });
   }
 
-  // URLs are normalized exactly as they will be stored, so dedupe compares
-  // like with like.
-  const siteUrl = data.mode === "repo" ? null : data.siteUrl || null;
-  const repoUrl = data.mode === "site" ? null : data.repoUrl || null;
+  // data.siteUrl / data.repoUrl are already normalized by validateScanInput
+  // and null for the mode's unused target, so dedupe compares like with like
+  // and storage always holds the canonical spelling.
+  const siteUrl = data.siteUrl;
+  const repoUrl = data.repoUrl;
 
   const db = getDb();
 
@@ -207,7 +219,16 @@ export async function POST(request: Request) {
     } catch {
       // Best effort: the row already exists; the failure is logged by Inngest client.
     }
-    return errorResponse(500, "Something went wrong. Please try again.");
+    return NextResponse.json(
+      {
+        error: "enqueue_failed",
+        message: "We couldn't start the scan. Please try again in a moment.",
+      },
+      {
+        status: 503,
+        headers: { "Retry-After": "30", "Cache-Control": "no-store" },
+      },
+    );
   }
 
   const response = NextResponse.json({ id: scanId }, { status: 201 });
