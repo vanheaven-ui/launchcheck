@@ -1,6 +1,5 @@
 "use client";
 
-import { zodResolver } from "@hookform/resolvers/zod";
 import { useRouter } from "next/navigation";
 import { useEffect, useId, useRef, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
@@ -10,7 +9,9 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { formatCountdown, parseRateLimitError, remainingSeconds } from "@/lib/retry-after";
-import { type ScanMode, type ScanRequest, scanRequestSchema } from "@/lib/scanner/validation";
+import { buildScanPayload } from "@/lib/scan-payload";
+import { type ScanMode, validateScanInput } from "@/lib/scanner/validation";
+import { fieldErrorMessage, parseFieldErrors, type ScanInputFields } from "@/lib/target-input";
 
 const MODE_OPTIONS: { value: ScanMode; label: string }[] = [
   { value: "site", label: "Site" },
@@ -20,6 +21,21 @@ const MODE_OPTIONS: { value: ScanMode; label: string }[] = [
 
 const DEFAULT_429_SECONDS = 60;
 const DEFAULT_503_SECONDS = 30;
+
+const FIELD_ORDER = ["siteUrl", "repoUrl", "ownership"] as const;
+
+type FieldErrors = {
+  siteUrl?: string;
+  repoUrl?: string;
+  ownership?: string;
+};
+
+type ScanFormValues = {
+  mode: ScanMode;
+  siteUrl: string;
+  repoUrl: string;
+  acceptedOwnership: boolean;
+};
 
 function retryAfterHeaderSeconds(response: Response, fallback: number): number {
   const raw = response.headers.get("retry-after");
@@ -45,8 +61,10 @@ export function ScanForm() {
   const modeLabelId = `${uid}-mode-label`;
   const siteUrlId = `${uid}-site-url`;
   const siteUrlErrorId = `${uid}-site-url-error`;
+  const siteUrlHintId = `${uid}-site-url-hint`;
   const repoUrlId = `${uid}-repo-url`;
   const repoUrlErrorId = `${uid}-repo-url-error`;
+  const repoUrlHintId = `${uid}-repo-url-hint`;
   const ownershipId = `${uid}-accepted-ownership`;
   const ownershipLabelId = `${uid}-accepted-ownership-label`;
   const ownershipErrorId = `${uid}-accepted-ownership-error`;
@@ -54,6 +72,7 @@ export function ScanForm() {
   const politeId = `${uid}-polite`;
 
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
   // Server-imposed cooldown (429/503): submit stays disabled until it ends.
   const [cooldown, setCooldown] = useState<{ message: string; retryAt: number } | null>(null);
@@ -61,14 +80,7 @@ export function ScanForm() {
   const [politeMessage, setPoliteMessage] = useState("");
   const announcedMinuteRef = useRef<number | null>(null);
 
-  const {
-    register,
-    handleSubmit,
-    control,
-    watch,
-    formState: { errors },
-  } = useForm<ScanRequest>({
-    resolver: zodResolver(scanRequestSchema),
+  const { register, handleSubmit, control, watch, getValues } = useForm<ScanFormValues>({
     defaultValues: {
       mode: "site",
       siteUrl: "",
@@ -117,14 +129,68 @@ export function ScanForm() {
     setPoliteMessage(`You can try again in ${formatCountdown(retryAfterSeconds)}.`);
   }
 
-  async function onSubmit(values: ScanRequest) {
-    setIsSubmitting(true);
+  function clearFieldError(field: keyof FieldErrors) {
+    setFieldErrors((current) => {
+      if (current[field] === undefined) {
+        return current;
+      }
+      const next = { ...current };
+      delete next[field];
+      return next;
+    });
+  }
+
+  function applyFieldErrors(fields: ScanInputFields) {
+    const next: FieldErrors = {};
+    if (fields.siteUrl) {
+      next.siteUrl = fieldErrorMessage(fields.siteUrl);
+    }
+    if (fields.repoUrl) {
+      next.repoUrl = fieldErrorMessage(fields.repoUrl);
+    }
+    if (fields.ownership) {
+      next.ownership = fieldErrorMessage(fields.ownership);
+    }
+    setFieldErrors(next);
+    if (fields.form) {
+      setSubmitError(fieldErrorMessage(fields.form));
+    } else {
+      setSubmitError(null);
+    }
+    // Move focus to the first invalid field.
+    const firstInvalid = FIELD_ORDER.find((key) => fields[key] !== undefined);
+    if (firstInvalid) {
+      const id =
+        firstInvalid === "siteUrl"
+          ? siteUrlId
+          : firstInvalid === "repoUrl"
+            ? repoUrlId
+            : ownershipId;
+      document.getElementById(id)?.focus();
+    }
+  }
+
+  async function onSubmit() {
+    const values = getValues();
+    // Build the payload once: the validated value and the sent value are
+    // identical, and the hidden mode's field is always blanked (react-hook-form
+    // keeps unmounted input values, which would otherwise trigger mode_mismatch).
+    const payload = buildScanPayload(values);
+    const result = validateScanInput(payload);
+
     setSubmitError(null);
+    if (!result.ok) {
+      applyFieldErrors(result.fields);
+      return;
+    }
+    setFieldErrors({});
+
+    setIsSubmitting(true);
     try {
       const response = await fetch("/api/scans", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(values),
+        body: JSON.stringify(payload),
       });
 
       // 201 = new scan; 200 = an identical scan was reused (deduplicated).
@@ -135,7 +201,15 @@ export function ScanForm() {
           return;
         }
       }
-      if (response.status === 429) {
+      if (response.status === 400) {
+        const bodyJson: unknown = await response.json().catch(() => null);
+        const fields = parseFieldErrors(bodyJson);
+        if (fields) {
+          applyFieldErrors(fields);
+        } else {
+          setSubmitError(fieldErrorMessage("bad_request"));
+        }
+      } else if (response.status === 429) {
         const bodyJson: unknown = await response.json().catch(() => null);
         const payload = parseRateLimitError(bodyJson);
         const retryAfter =
@@ -156,6 +230,8 @@ export function ScanForm() {
           "Scanning is temporarily unavailable. Please try again in a moment.",
         );
         startCooldown(message, retryAfter);
+      } else if (response.status >= 500) {
+        setSubmitError("Something went wrong on our side. Please try again in a moment.");
       } else {
         setSubmitError("Something went wrong. Please try again.");
       }
@@ -185,6 +261,8 @@ export function ScanForm() {
                 onValueChange={(value) => {
                   if (value) {
                     field.onChange(value as ScanMode);
+                    setFieldErrors({});
+                    setSubmitError(null);
                   }
                 }}
                 aria-labelledby={modeLabelId}
@@ -199,6 +277,10 @@ export function ScanForm() {
           />
         </div>
 
+        <p className="text-sm text-[var(--ink-soft)]">
+          You can paste a web address like example.com or a GitHub link like github.com/owner/repo.
+        </p>
+
         {showSite ? (
           <div>
             <Label htmlFor={siteUrlId}>Site URL</Label>
@@ -206,16 +288,21 @@ export function ScanForm() {
               id={siteUrlId}
               type="url"
               inputMode="url"
-              autoComplete="url"
+              autoComplete="off"
               placeholder="https://your-app.com"
               className="mt-1.5 font-mono"
-              aria-invalid={Boolean(errors.siteUrl)}
-              aria-describedby={errors.siteUrl ? siteUrlErrorId : undefined}
-              {...register("siteUrl")}
+              aria-invalid={Boolean(fieldErrors.siteUrl)}
+              aria-describedby={fieldErrors.siteUrl ? siteUrlErrorId : siteUrlHintId}
+              {...register("siteUrl", {
+                onChange: () => clearFieldError("siteUrl"),
+              })}
             />
-            {errors.siteUrl ? (
+            <p id={siteUrlHintId} className="mt-1 text-sm text-[var(--ink-soft)]">
+              The address of the site you want checked, e.g. example.com.
+            </p>
+            {fieldErrors.siteUrl ? (
               <p id={siteUrlErrorId} role="alert" className="mt-1.5 text-sm text-[var(--critical)]">
-                {errors.siteUrl.message}
+                {fieldErrors.siteUrl}
               </p>
             ) : null}
           </div>
@@ -228,16 +315,21 @@ export function ScanForm() {
               id={repoUrlId}
               type="url"
               inputMode="url"
-              autoComplete="url"
+              autoComplete="off"
               placeholder="https://github.com/owner/repo"
               className="mt-1.5 font-mono"
-              aria-invalid={Boolean(errors.repoUrl)}
-              aria-describedby={errors.repoUrl ? repoUrlErrorId : undefined}
-              {...register("repoUrl")}
+              aria-invalid={Boolean(fieldErrors.repoUrl)}
+              aria-describedby={fieldErrors.repoUrl ? repoUrlErrorId : repoUrlHintId}
+              {...register("repoUrl", {
+                onChange: () => clearFieldError("repoUrl"),
+              })}
             />
-            {errors.repoUrl ? (
+            <p id={repoUrlHintId} className="mt-1 text-sm text-[var(--ink-soft)]">
+              A public GitHub repository, e.g. github.com/owner/repo.
+            </p>
+            {fieldErrors.repoUrl ? (
               <p id={repoUrlErrorId} role="alert" className="mt-1.5 text-sm text-[var(--critical)]">
-                {errors.repoUrl.message}
+                {fieldErrors.repoUrl}
               </p>
             ) : null}
           </div>
@@ -275,10 +367,13 @@ export function ScanForm() {
               <Checkbox
                 id={ownershipId}
                 checked={field.value}
-                onCheckedChange={(checked) => field.onChange(checked === true)}
-                aria-invalid={Boolean(errors.acceptedOwnership)}
+                onCheckedChange={(checked) => {
+                  field.onChange(checked === true);
+                  clearFieldError("ownership");
+                }}
+                aria-invalid={Boolean(fieldErrors.ownership)}
                 aria-labelledby={ownershipLabelId}
-                aria-describedby={errors.acceptedOwnership ? ownershipErrorId : undefined}
+                aria-describedby={fieldErrors.ownership ? ownershipErrorId : undefined}
                 className="mt-0.5"
               />
             )}
@@ -287,9 +382,9 @@ export function ScanForm() {
             <Label id={ownershipLabelId} htmlFor={ownershipId} className="cursor-pointer">
               I own this site or repo, or have permission to scan it.
             </Label>
-            {errors.acceptedOwnership ? (
+            {fieldErrors.ownership ? (
               <p id={ownershipErrorId} role="alert" className="mt-1 text-sm text-[var(--critical)]">
-                {errors.acceptedOwnership.message}
+                {fieldErrors.ownership}
               </p>
             ) : null}
           </div>

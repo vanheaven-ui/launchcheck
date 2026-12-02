@@ -214,11 +214,106 @@ describe("POST /api/scans", () => {
     expect(other.status).toBe(201);
   });
 
-  it("returns 500 and marks the scan failed when Inngest send fails", async () => {
+  it("returns 503 with Retry-After and marks the scan failed when Inngest send fails", async () => {
     mocks.inngestSend.mockRejectedValueOnce(new Error("inngest down"));
     const response = await POST(makeRequest(VALID_BODY, "203.0.113.70"));
-    expect(response.status).toBe(500);
-    expect(mocks.updated[0]).toMatchObject({ status: "failed" });
+    expect(response.status).toBe(503);
+    expect(response.headers.get("retry-after")).toBe("30");
+    const body = await response.json();
+    expect(body.error).toBe("enqueue_failed");
+    expect(body.message).toContain("couldn't start the scan");
+    expect(mocks.updated[0]).toMatchObject({ status: "failed", error: "enqueue_failed" });
+  });
+
+  it("returns field error codes without echoing submitted values", async () => {
+    const response = await POST(
+      makeRequest({ ...VALID_BODY, siteUrl: "http://localhost:3000" }, "203.0.113.71"),
+    );
+    expect(response.status).toBe(400);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const body = await response.json();
+    expect(body.error).toBe("invalid_request");
+    // url-validation checks the port before the hostname, so :3000 reports
+    // blocked_port (still rejected, still without echoing the input).
+    expect(body.fields).toEqual({ siteUrl: "blocked_port" });
+    expect(JSON.stringify(body)).not.toContain("localhost");
+  });
+
+  it("never echoes a distinctive submitted value in the 400 body", async () => {
+    const marker = "gitlab.com/marker-repo-9f3e1a";
+    const response = await POST(
+      makeRequest(
+        { mode: "repo", siteUrl: "", repoUrl: `https://${marker}`, acceptedOwnership: true },
+        "203.0.113.76",
+      ),
+    );
+    expect(response.status).toBe(400);
+    const text = await response.text();
+    expect(text).not.toContain(marker);
+    expect(text).not.toContain("gitlab");
+  });
+
+  it("reports every invalid field at once", async () => {
+    const response = await POST(
+      makeRequest(
+        { mode: "both", siteUrl: "", repoUrl: "not a repo", acceptedOwnership: false },
+        "203.0.113.72",
+      ),
+    );
+    expect(response.status).toBe(400);
+    const body = await response.json();
+    expect(body.fields.siteUrl).toBe("required");
+    expect(body.fields.repoUrl).toBeDefined();
+    expect(body.fields.ownership).toBe("ownership_required");
+  });
+
+  it("returns bad_request for invalid JSON and non-object bodies", async () => {
+    for (const body of ["{not json", "null", "42", '["a"]']) {
+      const response = await POST(makeRequest(body, "203.0.113.73"));
+      expect(response.status).toBe(400);
+      const json = await response.json();
+      expect(json).toEqual({
+        error: "invalid_request",
+        fields: { form: "bad_request" },
+      });
+    }
+    expect(mocks.inserted).toHaveLength(0);
+  });
+
+  it("stores the normalized site URL", async () => {
+    const response = await POST(
+      makeRequest({ ...VALID_BODY, siteUrl: "example.com" }, "203.0.113.74"),
+    );
+    expect(response.status).toBe(201);
+    expect(mocks.inserted[0].siteUrl).toBe("https://example.com");
+  });
+
+  it("accepts the owner/repo shorthand and stores the canonical URL", async () => {
+    const response = await POST(
+      makeRequest(
+        { mode: "repo", siteUrl: "", repoUrl: "acme/app", acceptedOwnership: true },
+        "203.0.113.75",
+      ),
+    );
+    expect(response.status).toBe(201);
+    expect(mocks.inserted[0].repoUrl).toBe("https://github.com/acme/app");
+  });
+
+  it("accepts repo mode with a dotted shorthand and stores siteUrl as null", async () => {
+    const response = await POST(
+      makeRequest(
+        {
+          mode: "repo",
+          siteUrl: "",
+          repoUrl: "vercel/next.js",
+          acceptedOwnership: true,
+        },
+        "203.0.113.77",
+      ),
+    );
+    expect(response.status).toBe(201);
+    expect(mocks.inserted[0].repoUrl).toBe("https://github.com/vercel/next.js");
+    expect(mocks.inserted[0].siteUrl).toBeNull();
   });
 });
 
@@ -285,6 +380,30 @@ describe("POST /api/scans de-duplication", () => {
     const response = await POST(makeRequest(VALID_BODY, "203.0.113.86", generateAnonToken()));
     expect(response.status).toBe(201);
     expect(mocks.inserted).toHaveLength(1);
+  });
+
+  it("dedupes equivalent spellings that normalize identically", async () => {
+    const token = generateAnonToken();
+    mocks.scanRows.push(dedupeRow());
+    const response = await POST(
+      makeRequest({ ...VALID_BODY, siteUrl: "example.com" }, "203.0.113.88", token),
+    );
+    expect(response.status).toBe(200);
+
+    // The dedupe WHERE binds the normalized URL, not the raw spelling.
+    const dialect = new PgDialect();
+    const condition = mocks.selectWheres.at(-1) as Parameters<typeof dialect.sqlToQuery>[0];
+    const query = dialect.sqlToQuery(condition);
+    expect(query.params).toContain("https://example.com");
+    expect(query.params).not.toContain("example.com/");
+
+    // "https://example.com/" normalizes to the same value.
+    mocks.scanRows.length = 0;
+    mocks.scanRows.push(dedupeRow());
+    const second = await POST(
+      makeRequest({ ...VALID_BODY, siteUrl: "https://example.com/" }, "203.0.113.89", token),
+    );
+    expect(second.status).toBe(200);
   });
 
   it("never reuses a scan when no anon cookie is present", async () => {

@@ -148,7 +148,10 @@ export const scanRun = inngest.createFunction(
             });
             return { findingCount: 1 };
           }
-          throw new NonRetriableError("repo_unreachable");
+          // Include the allowlisted GithubErrorCode so the Inngest run shows
+          // the real reason (repo_not_found / repo_rate_limited / repo_unreachable)
+          // instead of a single collapsed code.
+          throw new NonRetriableError(`repo_unreachable:${result.reason}`);
         }
         await persistFindings(db, scanId, result.findings, { scope: "repo" });
         return { findingCount: result.findings.length };

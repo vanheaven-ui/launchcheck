@@ -106,6 +106,8 @@ npx inngest-cli@latest dev
 
 3. Open `http://localhost:3000`, fill in the scan form, and submit. The app redirects to `/scan/<id>`, which polls every 2 seconds until the scan completes.
 
+The form accepts paste-friendly input: site addresses may omit the scheme (`example.com` becomes `https://example.com`), and repo fields accept `owner/repo`, `github.com/owner/repo`, `git@github.com:owner/repo`, or full GitHub URLs — all normalized to `https://github.com/<owner>/<repo>` before validation and storage. Field-level errors are shown inline; the API returns `{ error: "invalid_request", fields }` with HTTP 400 and never echoes submitted values.
+
 Notes:
 
 - `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` are optional locally — an in-memory rate limiter is used instead. They are **required in production** (the app fails closed with 503 without them).
