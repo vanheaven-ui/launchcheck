@@ -1,8 +1,10 @@
 import { eq } from "drizzle-orm";
 import { NonRetriableError } from "inngest";
 import { z } from "zod";
+import { createAiBudget } from "@/lib/ai/budget";
+import { explainFindings } from "@/lib/ai/explain";
 import { getDb } from "@/lib/db";
-import { scans } from "@/lib/db/schema";
+import { findings, scans } from "@/lib/db/schema";
 import { getEnv } from "@/lib/env";
 import { inngest } from "@/lib/inngest/client";
 import { productionFetcher } from "@/lib/scanner/fetcher";
@@ -14,6 +16,7 @@ import { runSiteScan } from "@/lib/scanner/scan-site";
 import { STEP } from "@/lib/scanner/steps";
 import { validateTargetUrl } from "@/lib/scanner/url-validation";
 import { repoUrlField } from "@/lib/scanner/validation";
+import { computeScore } from "@/lib/scoring";
 
 const scanRequestedEvent = z.object({
   name: z.literal("scan/requested"),
@@ -157,6 +160,81 @@ export const scanRun = inngest.createFunction(
         return { findingCount: result.findings.length };
       });
     }
+
+    // Score every persisted finding and store score + grade on the scan.
+    await step.run(STEP.score, async () => {
+      await setScanStep(db, scanId, STEP.score);
+      const rows = await db
+        .select({
+          checkId: findings.checkId,
+          severity: findings.severity,
+          confidence: findings.confidence,
+        })
+        .from(findings)
+        .where(eq(findings.scanId, scanId));
+      const { score, grade } = computeScore(rows);
+      await db.update(scans).set({ score, grade }).where(eq(scans.id, scanId));
+      return { score };
+    });
+
+    // Write plain-English explanations. AI problems are handled inside
+    // explainFindings (fallbacks), so this step only fails on database errors.
+    await step.run(STEP.explain, async () => {
+      await setScanStep(db, scanId, STEP.explain);
+      const rows = await db
+        .select({
+          id: findings.id,
+          checkId: findings.checkId,
+          severity: findings.severity,
+          confidence: findings.confidence,
+          title: findings.title,
+          evidenceRedacted: findings.evidenceRedacted,
+        })
+        .from(findings)
+        .where(eq(findings.scanId, scanId));
+
+      const outcome = await explainFindings({
+        findings: rows.map((row) => ({
+          id: row.id,
+          checkId: row.checkId,
+          severity: row.severity,
+          confidence: row.confidence,
+          title: row.title,
+          evidence: row.evidenceRedacted,
+        })),
+        budget: createAiBudget(),
+      });
+
+      // One db.batch of updates per chunk of at most 50 rows.
+      const updates = outcome.results.map((result) =>
+        db
+          .update(findings)
+          .set({
+            plainTitle: result.plainTitle,
+            whyItMatters: result.whyItMatters,
+            suggestedFix: result.suggestedFix,
+            effort: result.effort,
+          })
+          .where(eq(findings.id, result.id)),
+      );
+      for (let i = 0; i < updates.length; i += 50) {
+        const chunk = updates.slice(i, i + 50) as [
+          (typeof updates)[number],
+          ...(typeof updates)[number][],
+        ];
+        await db.batch(chunk);
+      }
+
+      await db
+        .update(scans)
+        .set({
+          aiInputTokens: outcome.usage.inputTokens,
+          aiOutputTokens: outcome.usage.outputTokens,
+        })
+        .where(eq(scans.id, scanId));
+
+      return { explained: outcome.results.length, aiUsed: outcome.aiUsed };
+    });
 
     await step.run(STEP.finalize, async () => {
       await setScanStep(db, scanId, STEP.finalize);

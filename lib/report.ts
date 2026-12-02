@@ -1,0 +1,150 @@
+import { countBySeverity, severityRank } from "@/lib/scanner/severity";
+import type { Category, Confidence, Severity } from "@/lib/scanner/types";
+import { GITHUB_REPO_URL } from "@/lib/scanner/validation";
+
+/**
+ * Pure builder for GET /api/scans/[id]/report (Phase 4A).
+ *
+ * Server-side gating: when `unlocked` is false the payload contains ONLY the
+ * top 3 non-info findings as { id, severity, title } plus lockedCount — no
+ * explanations, evidence, locations, check ids, or titles beyond those three.
+ * When unlocked, every finding exposes the full stored (already redacted)
+ * fields.
+ */
+
+export type ReportScanInput = {
+  id: string;
+  score: number | null;
+  grade: string | null;
+  siteUrl: string | null;
+  repoUrl: string | null;
+};
+
+export type ReportFindingInput = {
+  id: string;
+  checkId: string;
+  category: Category;
+  severity: Severity;
+  confidence: Confidence;
+  title: string;
+  plainTitle: string | null;
+  whyItMatters: string | null;
+  suggestedFix: string | null;
+  effort: string | null;
+  evidenceRedacted: string;
+  location: string | null;
+};
+
+export type ReportPayload = {
+  id: string;
+  score: number | null;
+  grade: string | null;
+  counts: Record<Severity, number>;
+  targets: { site?: string; repo?: string };
+  locked: boolean;
+  lockedCount: number;
+  findings: Record<string, unknown>[];
+};
+
+const CONFIDENCE_RANK: Record<Confidence, number> = { high: 0, medium: 1, low: 2 };
+const LOCKED_FINDINGS_LIMIT = 3;
+
+function sortFindings(findings: readonly ReportFindingInput[]): ReportFindingInput[] {
+  return [...findings].sort((a, b) => {
+    const bySeverity = severityRank(a.severity) - severityRank(b.severity);
+    if (bySeverity !== 0) {
+      return bySeverity;
+    }
+    const byConfidence = CONFIDENCE_RANK[a.confidence] - CONFIDENCE_RANK[b.confidence];
+    if (byConfidence !== 0) {
+      return byConfidence;
+    }
+    const byCheck = a.checkId.localeCompare(b.checkId);
+    if (byCheck !== 0) {
+      return byCheck;
+    }
+    return a.id.localeCompare(b.id);
+  });
+}
+
+function siteHostname(siteUrl: string | null): string | undefined {
+  if (!siteUrl) {
+    return undefined;
+  }
+  try {
+    return new URL(siteUrl).hostname;
+  } catch {
+    return undefined;
+  }
+}
+
+function repoSlug(repoUrl: string | null): string | undefined {
+  if (!repoUrl) {
+    return undefined;
+  }
+  const match = GITHUB_REPO_URL.exec(repoUrl.trim());
+  const owner = match?.[1];
+  const repo = match?.[2]?.replace(/\.git$/i, "");
+  return owner && repo ? `${owner}/${repo}` : undefined;
+}
+
+export function buildReportPayload(input: {
+  scan: ReportScanInput;
+  findings: readonly ReportFindingInput[];
+  unlocked: boolean;
+}): ReportPayload {
+  const { scan, unlocked } = input;
+  const sorted = sortFindings(input.findings);
+  const targets: { site?: string; repo?: string } = {};
+  const site = siteHostname(scan.siteUrl);
+  const repo = repoSlug(scan.repoUrl);
+  if (site) {
+    targets.site = site;
+  }
+  if (repo) {
+    targets.repo = repo;
+  }
+
+  const base = {
+    id: scan.id,
+    score: scan.score,
+    grade: scan.grade,
+    counts: countBySeverity(sorted),
+    targets,
+  };
+
+  if (unlocked) {
+    return {
+      ...base,
+      locked: false,
+      lockedCount: 0,
+      findings: sorted.map((finding) => ({
+        id: finding.id,
+        severity: finding.severity,
+        confidence: finding.confidence,
+        checkId: finding.checkId,
+        category: finding.category,
+        title: finding.title,
+        plainTitle: finding.plainTitle,
+        whyItMatters: finding.whyItMatters,
+        suggestedFix: finding.suggestedFix,
+        effort: finding.effort,
+        evidence: finding.evidenceRedacted,
+        location: finding.location,
+      })),
+    };
+  }
+
+  const nonInfo = sorted.filter((finding) => finding.severity !== "info");
+  const shown = nonInfo.slice(0, LOCKED_FINDINGS_LIMIT);
+  return {
+    ...base,
+    locked: true,
+    lockedCount: Math.max(0, nonInfo.length - shown.length),
+    findings: shown.map((finding) => ({
+      id: finding.id,
+      severity: finding.severity,
+      title: finding.plainTitle ?? finding.title,
+    })),
+  };
+}
