@@ -1,13 +1,7 @@
-import type { RawFinding, Severity } from "@/lib/scanner/types";
+import { type RawFinding, SEVERITY_VALUES, type Severity } from "@/lib/scanner/types";
 
 /** Ordered most-severe first. Index is the severity rank (lower = worse). */
-export const SEVERITIES: readonly Severity[] = [
-  "critical",
-  "high",
-  "medium",
-  "low",
-  "info",
-] as const;
+export const SEVERITIES: readonly Severity[] = SEVERITY_VALUES;
 
 export function severityRank(severity: Severity): number {
   return SEVERITIES.indexOf(severity);

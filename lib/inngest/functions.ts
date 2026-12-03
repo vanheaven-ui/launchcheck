@@ -7,6 +7,7 @@ import { getDb } from "@/lib/db";
 import { findings, scans } from "@/lib/db/schema";
 import { getEnv } from "@/lib/env";
 import { inngest } from "@/lib/inngest/client";
+import { writeFindingExplanations, writeTokenUsage } from "@/lib/inngest/write-explanations";
 import { productionFetcher } from "@/lib/scanner/fetcher";
 import { createOctokitGithubClient } from "@/lib/scanner/github";
 import { createOsvClient } from "@/lib/scanner/osv";
@@ -178,7 +179,9 @@ export const scanRun = inngest.createFunction(
     });
 
     // Write plain-English explanations. AI problems are handled inside
-    // explainFindings (fallbacks), so this step only fails on database errors.
+    // explainFindings (fallbacks); a failed explanation WRITE is logged and
+    // reported via writeFailed but never fails the scan — the report API
+    // recomputes missing explanation fields with fallbacks at read time.
     await step.run(STEP.explain, async () => {
       await setScanStep(db, scanId, STEP.explain);
       const rows = await db
@@ -205,35 +208,27 @@ export const scanRun = inngest.createFunction(
         budget: createAiBudget(),
       });
 
-      // One db.batch of updates per chunk of at most 50 rows.
-      const updates = outcome.results.map((result) =>
-        db
-          .update(findings)
-          .set({
-            plainTitle: result.plainTitle,
-            whyItMatters: result.whyItMatters,
-            suggestedFix: result.suggestedFix,
-            effort: result.effort,
-          })
-          .where(eq(findings.id, result.id)),
-      );
-      for (let i = 0; i < updates.length; i += 50) {
-        const chunk = updates.slice(i, i + 50) as [
-          (typeof updates)[number],
-          ...(typeof updates)[number][],
-        ];
-        await db.batch(chunk);
-      }
+      // Findings write and token-usage write are independent: each has its
+      // own try/catch inside the helpers so one failing cannot lose the other
+      // or fail the scan.
+      const { writeFailed } = await writeFindingExplanations(db, outcome.results);
+      const { writeFailed: tokensWriteFailed } = await writeTokenUsage(db, scanId, outcome);
 
-      await db
-        .update(scans)
-        .set({
-          aiInputTokens: outcome.usage.inputTokens,
-          aiOutputTokens: outcome.usage.outputTokens,
-        })
-        .where(eq(scans.id, scanId));
+      console.info("explain", {
+        aiUsed: outcome.aiUsed,
+        explained: outcome.results.length,
+        inputTokens: outcome.usage.inputTokens,
+        outputTokens: outcome.usage.outputTokens,
+        usageUnavailable: outcome.usageUnavailable,
+      });
 
-      return { explained: outcome.results.length, aiUsed: outcome.aiUsed };
+      return {
+        explained: outcome.results.length,
+        aiUsed: outcome.aiUsed,
+        writeFailed,
+        tokensWriteFailed,
+        usageUnavailable: outcome.usageUnavailable,
+      };
     });
 
     await step.run(STEP.finalize, async () => {

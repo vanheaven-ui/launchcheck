@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { EFFORT_LEVELS } from "@/lib/effort";
 import {
-  type FallbackEffort,
   type FallbackFinding,
   fallbackExplanation,
   hasFallbackTemplate,
@@ -9,7 +9,7 @@ import { siteChecks } from "@/lib/scanner/registry";
 import { repoChecks } from "@/lib/scanner/repo-registry";
 import type { Confidence, Severity } from "@/lib/scanner/types";
 
-const EFFORTS: readonly FallbackEffort[] = ["5 min", "1 hour", "half day", "1+ day"];
+const EFFORTS: readonly string[] = EFFORT_LEVELS;
 
 /** Words that would make an explanation a security claim. */
 const CLAIM_RE = /\b(secure|safely|safety|safe|guarantee|guaranteed|unhackable)\b/i;

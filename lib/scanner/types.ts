@@ -2,9 +2,14 @@ import type { IncomingHttpHeaders } from "node:http";
 import type { OsvClient } from "@/lib/scanner/osv";
 import type { SafeFetchResult } from "@/lib/scanner/safe-fetch";
 
-export type Severity = "critical" | "high" | "medium" | "low" | "info";
-export type Confidence = "high" | "medium" | "low";
-export type Category = "security" | "secrets" | "performance" | "reliability";
+export const SEVERITY_VALUES = ["critical", "high", "medium", "low", "info"] as const;
+export type Severity = (typeof SEVERITY_VALUES)[number];
+
+export const CONFIDENCE_VALUES = ["high", "medium", "low"] as const;
+export type Confidence = (typeof CONFIDENCE_VALUES)[number];
+
+export const CATEGORY_VALUES = ["security", "secrets", "performance", "reliability"] as const;
+export type Category = (typeof CATEGORY_VALUES)[number];
 
 /** A raw finding. `evidence` must already be redacted before it gets here. */
 export type RawFinding = {

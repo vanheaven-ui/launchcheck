@@ -1,3 +1,4 @@
+import type { EffortLevel } from "@/lib/effort";
 import type { Confidence, Severity } from "@/lib/scanner/types";
 
 /**
@@ -8,7 +9,7 @@ import type { Confidence, Severity } from "@/lib/scanner/types";
  * "secure" or "safe". Evidence text is never copied into an explanation.
  */
 
-export type FallbackEffort = "5 min" | "1 hour" | "half day" | "1+ day";
+export type FallbackEffort = EffortLevel;
 
 export type FallbackFinding = {
   checkId: string;

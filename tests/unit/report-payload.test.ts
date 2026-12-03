@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { EFFORT_LEVELS } from "@/lib/effort";
+import { fallbackExplanation } from "@/lib/explanations/fallbacks";
 import { buildReportPayload, type ReportFindingInput } from "@/lib/report";
 
 function row(overrides: Partial<ReportFindingInput> = {}): ReportFindingInput {
@@ -124,5 +126,64 @@ describe("buildReportPayload", () => {
     });
     expect(payload.findings[0]).toEqual({ id: "f-1", severity: "medium", title: "Raw title" });
     expect(payload.lockedCount).toBe(0);
+  });
+
+  it("unlocked mode recomputes explanations with fallbacks when columns are null", () => {
+    const finding = row({
+      plainTitle: null,
+      whyItMatters: null,
+      suggestedFix: null,
+      effort: null,
+    });
+    const payload = buildReportPayload({ scan, findings: [finding], unlocked: true });
+    const expected = fallbackExplanation({
+      checkId: finding.checkId,
+      severity: finding.severity,
+      confidence: finding.confidence,
+      title: finding.title,
+      evidence: finding.evidenceRedacted,
+    });
+    expect(payload.findings[0]).toMatchObject(expected);
+    expect(EFFORT_LEVELS).toContain((payload.findings[0] as { effort: string }).effort);
+  });
+
+  it("unlocked mode falls back when ANY explanation column is null", () => {
+    const payload = buildReportPayload({
+      scan,
+      findings: [row({ suggestedFix: null })],
+      unlocked: true,
+    });
+    const f = payload.findings[0] as Record<string, unknown>;
+    expect(typeof f.plainTitle).toBe("string");
+    expect(typeof f.whyItMatters).toBe("string");
+    expect(typeof f.suggestedFix).toBe("string");
+    expect(EFFORT_LEVELS).toContain(f.effort);
+  });
+
+  it("maps stored effort back to the app label and rejects unknown values", () => {
+    const stored = buildReportPayload({
+      scan,
+      findings: [row({ effort: "half day" })],
+      unlocked: true,
+    });
+    expect((stored.findings[0] as { effort: string }).effort).toBe("half day");
+
+    const bogus = buildReportPayload({
+      scan,
+      findings: [row({ effort: "low" })], // legacy 0000 enum value
+      unlocked: true,
+    });
+    const f = bogus.findings[0] as Record<string, unknown>;
+    expect(EFFORT_LEVELS).toContain(f.effort);
+    // Whole explanation is recomputed, not just effort.
+    expect(f.plainTitle).toBe(
+      fallbackExplanation({
+        checkId: "site.headers.hsts",
+        severity: "medium",
+        confidence: "high",
+        title: "Missing HSTS header",
+        evidence: "header not present",
+      }).plainTitle,
+    );
   });
 });

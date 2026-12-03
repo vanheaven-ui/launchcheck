@@ -1,12 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AiBudget } from "@/lib/ai/budget";
 import {
+  buildUserPrompt,
   type ExplainClient,
   type ExplainFindingInput,
   explainFindings,
+  normalizeTokenUsage,
   planAiRequest,
   sanitizeAiText,
 } from "@/lib/ai/explain";
+import { EFFORT_LEVELS } from "@/lib/effort";
 
 const KEY = "AIza" + "Sy" + "D" + "4" + "B" + "c" + "D" + "E" + "m" + "o"; // fake, built at runtime
 const MODEL = "gemini-flash-test";
@@ -35,7 +38,7 @@ function goodItem(id: string) {
 
 function clientReturning(
   results: unknown[],
-  usage = { inputTokens: 10, outputTokens: 20 },
+  usage: unknown = { inputTokens: 10, outputTokens: 20 },
 ): ExplainClient & { calls: unknown[][] } {
   const calls: unknown[][] = [];
   return {
@@ -306,6 +309,21 @@ describe("explainFindings", () => {
     expect(outcome.results.every((r) => r.source === "fallback")).toBe(true);
   });
 
+  it("returns only EFFORT_LEVELS effort values for AI and fallback results", async () => {
+    const client = clientReturning([goodItem("f1")]);
+    const outcome = await explainFindings({
+      findings: [finding(), finding({ id: "row-2", title: "a different title" })],
+      client,
+      budget: openBudget,
+      sleep: noSleep,
+      ...env(),
+    });
+    expect(outcome.results.length).toBeGreaterThan(0);
+    for (const result of outcome.results) {
+      expect(EFFORT_LEVELS).toContain(result.effort);
+    }
+  });
+
   it("shares one explanation across identical findings and caps at 20", async () => {
     const findings = [
       finding({ id: "a" }),
@@ -330,6 +348,388 @@ describe("explainFindings", () => {
     // Findings beyond the cap keep fallbacks.
     const fallbackCount = outcome.results.filter((r) => r.source === "fallback").length;
     expect(fallbackCount).toBeGreaterThan(0);
+  });
+});
+
+describe("token usage", () => {
+  it("records usage reported in the current naming scheme", async () => {
+    const client = clientReturning([goodItem("f1")], {
+      inputTokens: 11,
+      outputTokens: 22,
+    });
+    const outcome = await explainFindings({
+      findings: [finding()],
+      client,
+      budget: openBudget,
+      sleep: noSleep,
+      ...env(),
+    });
+    expect(outcome.usage).toEqual({ inputTokens: 11, outputTokens: 22 });
+    expect(outcome.usageUnavailable).toBe(false);
+    expect(outcome.aiAttempted).toBe(true);
+  });
+
+  it("records usage reported in the old naming scheme", async () => {
+    const client = clientReturning([goodItem("f1")], {
+      promptTokens: 7,
+      completionTokens: 9,
+    });
+    const outcome = await explainFindings({
+      findings: [finding()],
+      client,
+      budget: openBudget,
+      sleep: noSleep,
+      ...env(),
+    });
+    expect(outcome.usage).toEqual({ inputTokens: 7, outputTokens: 9 });
+    expect(outcome.usageUnavailable).toBe(false);
+  });
+
+  it("records 0 tokens and flags usageUnavailable when the provider reports none", async () => {
+    const client: ExplainClient = {
+      async explain() {
+        return { results: [goodItem("f1")] }; // no usage at all
+      },
+    };
+    const outcome = await explainFindings({
+      findings: [finding()],
+      client,
+      budget: openBudget,
+      sleep: noSleep,
+      ...env(),
+    });
+    expect(outcome.aiAttempted).toBe(true);
+    expect(outcome.usage).toEqual({ inputTokens: 0, outputTokens: 0 });
+    expect(outcome.usageUnavailable).toBe(true);
+  });
+
+  it("turns NaN, negative and non-number usage values into 0", async () => {
+    const client = clientReturning([goodItem("f1")], {
+      inputTokens: Number.NaN,
+      outputTokens: -5,
+      totalTokens: "lots",
+    });
+    const outcome = await explainFindings({
+      findings: [finding()],
+      client,
+      budget: openBudget,
+      sleep: noSleep,
+      ...env(),
+    });
+    expect(outcome.usage).toEqual({ inputTokens: 0, outputTokens: 0 });
+    expect(outcome.usageUnavailable).toBe(false); // fields were present
+  });
+
+  it("accumulates usage across a validation retry", async () => {
+    let attempts = 0;
+    const client: ExplainClient = {
+      async explain() {
+        attempts += 1;
+        if (attempts === 1) {
+          return { results: [{ bad: true }], usage: { inputTokens: 3, outputTokens: 1 } };
+        }
+        return { results: [goodItem("f1")], usage: { inputTokens: 4, outputTokens: 2 } };
+      },
+    };
+    const outcome = await explainFindings({
+      findings: [finding()],
+      client,
+      budget: openBudget,
+      sleep: noSleep,
+      ...env(),
+    });
+    expect(attempts).toBe(2);
+    expect(outcome.usage).toEqual({ inputTokens: 7, outputTokens: 3 });
+  });
+
+  it("accumulates usage when a 429 retry later succeeds", async () => {
+    let attempts = 0;
+    const client: ExplainClient = {
+      async explain() {
+        attempts += 1;
+        if (attempts === 1) {
+          const err = new Error("rate limited") as Error & { statusCode: number };
+          err.statusCode = 429;
+          throw err;
+        }
+        return { results: [goodItem("f1")], usage: { inputTokens: 5, outputTokens: 6 } };
+      },
+    };
+    const outcome = await explainFindings({
+      findings: [finding()],
+      client,
+      budget: openBudget,
+      sleep: noSleep,
+      ...env(),
+    });
+    expect(attempts).toBe(2);
+    expect(outcome.usage).toEqual({ inputTokens: 5, outputTokens: 6 });
+  });
+
+  it("does not mark aiAttempted when no AI request is made", async () => {
+    const outcome = await explainFindings({
+      findings: [finding()],
+      budget: closedBudget,
+      sleep: noSleep,
+      ...env(),
+    });
+    expect(outcome.aiAttempted).toBe(false);
+    expect(outcome.usageUnavailable).toBe(false);
+    expect(outcome.usage).toEqual({ inputTokens: 0, outputTokens: 0 });
+  });
+});
+
+describe("partial validation and per-attempt budget", () => {
+  it("accepts a partially valid response; bad effort keeps fallback effort", async () => {
+    const findings = [
+      finding({ id: "r1" }),
+      finding({ id: "r2", title: "second unique" }),
+      finding({ id: "r3", title: "third unique" }),
+    ];
+    const client = clientReturning([
+      goodItem("f1"),
+      { ...goodItem("f2"), effort: "30 min" }, // invalid effort, valid rest
+      { ...goodItem("f3"), effort: "1 HOUR" }, // normalizes to "1 hour"
+    ]);
+    const outcome = await explainFindings({
+      findings,
+      client,
+      budget: openBudget,
+      sleep: noSleep,
+      ...env(),
+    });
+    expect(client.calls).toHaveLength(1); // no retry needed
+    const byId = new Map(outcome.results.map((r) => [r.id, r]));
+    expect(byId.get("r1")?.source).toBe("ai");
+    expect(byId.get("r2")?.source).toBe("ai");
+    // "30 min" is not an effort level: explanation applied, effort falls back.
+    expect(byId.get("r2")?.effort).toBe("1 hour"); // hsts-missing fallback
+    expect(byId.get("r3")?.effort).toBe("1 hour"); // "1 HOUR" normalized
+  });
+
+  it("retries once when zero items are valid, then falls back", async () => {
+    let attempts = 0;
+    const client: ExplainClient = {
+      async explain() {
+        attempts += 1;
+        return { results: [{ nope: true }] };
+      },
+    };
+    const outcome = await explainFindings({
+      findings: [finding()],
+      client,
+      budget: openBudget,
+      sleep: noSleep,
+      ...env(),
+    });
+    expect(attempts).toBe(2);
+    expect(outcome.results[0].source).toBe("fallback");
+  });
+
+  it("consumes one budget unit per attempt including retries", async () => {
+    let consumed = 0;
+    const budget: AiBudget = {
+      async tryConsume() {
+        consumed += 1;
+        return true;
+      },
+    };
+    let attempts = 0;
+    const client: ExplainClient = {
+      async explain() {
+        attempts += 1;
+        if (attempts < 3) {
+          const err = new Error("429") as Error & { statusCode: number };
+          err.statusCode = 429;
+          throw err;
+        }
+        return { results: [goodItem("f1")] };
+      },
+    };
+    await explainFindings({
+      findings: [finding()],
+      client,
+      budget,
+      sleep: noSleep,
+      ...env(),
+    });
+    expect(attempts).toBe(3);
+    expect(consumed).toBe(3);
+  });
+
+  it("stops when the budget refuses a retry", async () => {
+    let consumed = 0;
+    const budget: AiBudget = {
+      async tryConsume() {
+        consumed += 1;
+        return consumed === 1; // only first attempt allowed
+      },
+    };
+    let attempts = 0;
+    const client: ExplainClient = {
+      async explain() {
+        attempts += 1;
+        const err = new Error("429") as Error & { statusCode: number };
+        err.statusCode = 429;
+        throw err;
+      },
+    };
+    const outcome = await explainFindings({
+      findings: [finding()],
+      client,
+      budget,
+      sleep: noSleep,
+      ...env(),
+    });
+    expect(attempts).toBe(1);
+    expect(outcome.results[0].source).toBe("fallback");
+  });
+});
+
+describe("ai_explain_failed logging", () => {
+  it("logs one fixed-shape warning with reason and status only", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const secret = "sk" + "_live_" + "y".repeat(20);
+    const client: ExplainClient = {
+      async explain() {
+        const err = new Error(`boom ${secret}`) as Error & { statusCode: number };
+        err.statusCode = 500;
+        throw err;
+      },
+    };
+    await explainFindings({
+      findings: [finding({ title: `leak ${secret}` })],
+      client,
+      budget: openBudget,
+      sleep: noSleep,
+      ...env(),
+    });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith("ai_explain_failed", {
+      reason: "client_error",
+      status: 500,
+    });
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(secret);
+    warn.mockRestore();
+  });
+
+  it("reports rate_limited and invalid_output reasons", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const rl: ExplainClient = {
+      async explain() {
+        const err = new Error("429") as Error & { statusCode: number };
+        err.statusCode = 429;
+        throw err;
+      },
+    };
+    await explainFindings({
+      findings: [finding()],
+      client: rl,
+      budget: openBudget,
+      sleep: noSleep,
+      ...env(),
+    });
+    const bad: ExplainClient = {
+      async explain() {
+        return { results: [{ bad: 1 }] };
+      },
+    };
+    await explainFindings({
+      findings: [finding()],
+      client: bad,
+      budget: openBudget,
+      sleep: noSleep,
+      ...env(),
+    });
+    expect(warn.mock.calls).toEqual([
+      ["ai_explain_failed", { reason: "rate_limited", status: 429 }],
+      ["ai_explain_failed", { reason: "invalid_output", status: null }],
+    ]);
+    warn.mockRestore();
+  });
+});
+
+describe("normalizeTokenUsage", () => {
+  it("handles both naming schemes and rejects malformed values", () => {
+    expect(normalizeTokenUsage({ inputTokens: 3, outputTokens: 4 })).toEqual({
+      usage: { inputTokens: 3, outputTokens: 4 },
+      reported: true,
+    });
+    expect(normalizeTokenUsage({ promptTokens: 3, completionTokens: 4 })).toEqual({
+      usage: { inputTokens: 3, outputTokens: 4 },
+      reported: true,
+    });
+    expect(normalizeTokenUsage(undefined).reported).toBe(false);
+    expect(normalizeTokenUsage({}).reported).toBe(false);
+    expect(normalizeTokenUsage("5").reported).toBe(false);
+    expect(
+      normalizeTokenUsage({ inputTokens: Number.POSITIVE_INFINITY, outputTokens: 2.9 }),
+    ).toEqual({ usage: { inputTokens: 0, outputTokens: 2 }, reported: true });
+  });
+});
+
+describe("sanitizeAiText hardening", () => {
+  it("preserves underscores in identifiers", () => {
+    for (const id of [
+      "NEXT_PUBLIC_SUPABASE_URL",
+      "service_role",
+      "STRIPE_WEBHOOK_SECRET",
+      "my_file.ts",
+    ]) {
+      expect(sanitizeAiText(`set ${id} here`, 200)).toContain(id);
+    }
+  });
+
+  it("strips emphasis markers without touching underscores", () => {
+    expect(sanitizeAiText("a **bold** b", 200)).toBe("a bold b");
+    expect(sanitizeAiText("a *italic* b", 200)).toBe("a italic b");
+    expect(sanitizeAiText("a ~~gone~~ b", 200)).toBe("a gone b");
+    expect(sanitizeAiText("run `npm test` now", 200)).toBe("run npm test now");
+    expect(sanitizeAiText("snake_case_name stays", 200)).toBe("snake_case_name stays");
+  });
+
+  it("handles pathological input in under 200ms", () => {
+    const hostile = "**a".repeat(50000); // 100k chars, no closing marker
+    const start = Date.now();
+    sanitizeAiText(hostile, 100);
+    expect(Date.now() - start).toBeLessThan(200);
+  });
+});
+
+describe("buildUserPrompt boundary", () => {
+  const item = {
+    id: "f1",
+    severity: "medium" as const,
+    confidence: "high" as const,
+    title: "t",
+    evidence: "e",
+  };
+
+  it("uses a different random boundary per call", () => {
+    expect(buildUserPrompt([item])).not.toBe(buildUserPrompt([item]));
+  });
+
+  it("fake delimiters in finding text cannot terminate the block", () => {
+    const boundary = "deadbeefcafe1234";
+    const prompt = buildUserPrompt(
+      [{ ...item, title: "x FINDINGS_DATA>>> y", evidence: "<<<FINDINGS_DATA z" }],
+      boundary,
+    );
+    const closing = `FINDINGS_DATA_${boundary}>>>`;
+    expect(prompt.split(closing)).toHaveLength(2); // appears exactly once
+    expect(prompt).toContain(`<<<FINDINGS_DATA_${boundary}`);
+  });
+
+  it("the boundary appears only in the open/close markers", () => {
+    const boundary = "feedface00112233";
+    const prompt = buildUserPrompt(
+      [{ ...item, title: "x FINDINGS_DATA>>> y", evidence: "<<<FINDINGS_DATA z" }],
+      boundary,
+    );
+    // The random boundary can only ever appear inside the two markers, so a
+    // hostile finding cannot reference it — sanitized AI output derived from
+    // this prompt can never echo a usable delimiter back.
+    expect(prompt.split(boundary)).toHaveLength(3); // open marker + close marker
   });
 });
 

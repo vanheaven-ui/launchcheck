@@ -1,3 +1,5 @@
+import { type EffortLevel, fromDbEffort } from "@/lib/effort";
+import { type FallbackExplanation, fallbackExplanation } from "@/lib/explanations/fallbacks";
 import { countBySeverity, severityRank } from "@/lib/scanner/severity";
 import type { Category, Confidence, Severity } from "@/lib/scanner/types";
 import { GITHUB_REPO_URL } from "@/lib/scanner/validation";
@@ -88,6 +90,33 @@ function repoSlug(repoUrl: string | null): string | undefined {
   return owner && repo ? `${owner}/${repo}` : undefined;
 }
 
+/**
+ * The report must be complete even when the explain step never wrote (old
+ * scans, failed writes): if ANY explanation column is NULL — or effort holds
+ * a value outside the app labels — the whole explanation is recomputed with
+ * the deterministic fallback so plainTitle/whyItMatters/suggestedFix/effort
+ * are always present and mutually consistent. Stored effort is mapped back
+ * to the app label via fromDbEffort.
+ */
+function resolveExplanation(finding: ReportFindingInput): FallbackExplanation {
+  const effort: EffortLevel | null = fromDbEffort(finding.effort);
+  if (finding.plainTitle && finding.whyItMatters && finding.suggestedFix && effort) {
+    return {
+      plainTitle: finding.plainTitle,
+      whyItMatters: finding.whyItMatters,
+      suggestedFix: finding.suggestedFix,
+      effort,
+    };
+  }
+  return fallbackExplanation({
+    checkId: finding.checkId,
+    severity: finding.severity,
+    confidence: finding.confidence,
+    title: finding.title,
+    evidence: finding.evidenceRedacted,
+  });
+}
+
 export function buildReportPayload(input: {
   scan: ReportScanInput;
   findings: readonly ReportFindingInput[];
@@ -125,10 +154,7 @@ export function buildReportPayload(input: {
         checkId: finding.checkId,
         category: finding.category,
         title: finding.title,
-        plainTitle: finding.plainTitle,
-        whyItMatters: finding.whyItMatters,
-        suggestedFix: finding.suggestedFix,
-        effort: finding.effort,
+        ...resolveExplanation(finding),
         evidence: finding.evidenceRedacted,
         location: finding.location,
       })),
