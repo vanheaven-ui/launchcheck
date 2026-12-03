@@ -85,6 +85,25 @@ const envSchema = z
 
 export type Env = z.infer<typeof envSchema>;
 
+let warnedReportUnlockAll = false;
+
+/**
+ * Demo-only escape hatch: when REPORT_UNLOCK_ALL is exactly "1", every report
+ * is served unlocked. Any other value ("true", "0", "", unset) is false.
+ * In production a single warning is emitted per process because this switch
+ * bypasses the paywall for ALL scans.
+ */
+export function isReportUnlockedAll(): boolean {
+  if (process.env.REPORT_UNLOCK_ALL !== "1") {
+    return false;
+  }
+  if (process.env.NODE_ENV === "production" && !warnedReportUnlockAll) {
+    warnedReportUnlockAll = true;
+    console.warn("report_unlock_all_enabled");
+  }
+  return true;
+}
+
 let cached: Env | null = null;
 
 export function getEnv(): Env {

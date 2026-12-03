@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Check, Loader2, X } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import { ReportView } from "@/components/report/report-view";
 import { SeverityBadge } from "@/components/severity-badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -153,7 +154,9 @@ export function ScanStatus({ scanId }: { scanId: string }) {
     const topFindings = scan.topFindings ?? [];
     const totalFindings = counts ? SEVERITIES.reduce((sum, s) => sum + counts[s], 0) : 0;
 
-    return (
+    // Fallback summary shown if the report request fails or returns an
+    // invalid payload — ReportView renders it with a retry button.
+    const summary = (
       <section>
         <h1 className="font-display text-3xl tracking-tight text-ink">Scan complete</h1>
 
@@ -195,6 +198,12 @@ export function ScanStatus({ scanId }: { scanId: string }) {
         <Button asChild variant="outline" className="mt-6">
           <Link href="/">Run another scan</Link>
         </Button>
+      </section>
+    );
+
+    return (
+      <section>
+        <ReportView scanId={scan.id} completedAt={scan.createdAt ?? null} fallback={summary} />
       </section>
     );
   }

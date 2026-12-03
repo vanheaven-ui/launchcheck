@@ -119,6 +119,8 @@ Notes:
 
 See [`.env.example`](.env.example) for the full list. Phase 0 validates `DATABASE_URL` and `NEXT_PUBLIC_APP_URL` as required; other keys are optional until later phases enable their features.
 
+> `REPORT_UNLOCK_ALL=1` unlocks **every** report without payment. It exists for demos and local testing only until payments ship — do not set it in production.
+
 ## Scripts
 
 | Script | Purpose |

@@ -10,22 +10,26 @@ const mocks = vi.hoisted(() => ({
   scanRows: [] as Record<string, unknown>[],
   findingRows: [] as Record<string, unknown>[],
   dbError: null as Error | null,
+  selects: [] as { fields: Record<string, unknown>; table: unknown }[],
 }));
 
 vi.mock("@/lib/db", () => ({
   getDb: () => ({
-    select: () => ({
-      from: (table: unknown) => ({
-        where: () => {
-          const promise = Promise.resolve().then(() => {
-            if (mocks.dbError) {
-              throw mocks.dbError;
-            }
-            return table === findingsTable ? mocks.findingRows : mocks.scanRows;
-          });
-          return Object.assign(promise, { limit: () => promise });
-        },
-      }),
+    select: (fields: Record<string, unknown>) => ({
+      from: (table: unknown) => {
+        mocks.selects.push({ fields, table });
+        return {
+          where: () => {
+            const promise = Promise.resolve().then(() => {
+              if (mocks.dbError) {
+                throw mocks.dbError;
+              }
+              return table === findingsTable ? mocks.findingRows : mocks.scanRows;
+            });
+            return Object.assign(promise, { limit: () => promise });
+          },
+        };
+      },
     }),
   }),
 }));
@@ -78,6 +82,7 @@ beforeEach(() => {
   mocks.scanRows.length = 0;
   mocks.findingRows.length = 0;
   mocks.dbError = null;
+  mocks.selects.length = 0;
   delete process.env.REPORT_UNLOCK_ALL;
 });
 
@@ -152,6 +157,79 @@ describe("GET /api/scans/[id]/report", () => {
     const res = await callGet(SCAN_ID, OWNER_TOKEN);
     const body = (await res.json()) as { locked: boolean };
     expect(body.locked).toBe(false);
+  });
+
+  it("409s not_ready for queued scans", async () => {
+    mocks.scanRows.push(makeScanRow({ status: "queued" }));
+    const res = await callGet(SCAN_ID, OWNER_TOKEN);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "not_ready" });
+    expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("409s scan_failed for failed scans", async () => {
+    mocks.scanRows.push(makeScanRow({ status: "failed" }));
+    const res = await callGet(SCAN_ID, OWNER_TOKEN);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "scan_failed" });
+    expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("locked scans select ONLY the allowed finding columns", async () => {
+    mocks.scanRows.push(makeScanRow());
+    mocks.findingRows.push(makeFindingRow());
+    const res = await callGet(SCAN_ID, OWNER_TOKEN);
+    expect(res.status).toBe(200);
+    const findingsSelect = mocks.selects.find((s) => s.table === findingsTable);
+    expect(findingsSelect).toBeDefined();
+    expect(Object.keys(findingsSelect?.fields ?? {}).sort()).toEqual(
+      ["id", "checkId", "category", "severity", "confidence", "title", "plainTitle"].sort(),
+    );
+  });
+
+  it("unlocked scans select all finding columns", async () => {
+    mocks.scanRows.push(makeScanRow({ unlocked: true }));
+    mocks.findingRows.push(makeFindingRow());
+    const res = await callGet(SCAN_ID, OWNER_TOKEN);
+    expect(res.status).toBe(200);
+    const findingsSelect = mocks.selects.find((s) => s.table === findingsTable);
+    expect(Object.keys(findingsSelect?.fields ?? {}).sort()).toEqual(
+      [
+        "id",
+        "checkId",
+        "category",
+        "severity",
+        "confidence",
+        "title",
+        "plainTitle",
+        "whyItMatters",
+        "suggestedFix",
+        "effort",
+        "evidenceRedacted",
+        "location",
+      ].sort(),
+    );
+  });
+
+  it("REPORT_UNLOCK_ALL values other than '1' do not unlock", async () => {
+    process.env.REPORT_UNLOCK_ALL = "true";
+    mocks.scanRows.push(makeScanRow());
+    mocks.findingRows.push(makeFindingRow());
+    const res = await callGet(SCAN_ID, OWNER_TOKEN);
+    const body = (await res.json()) as { locked: boolean };
+    expect(body.locked).toBe(true);
+  });
+
+  it("logs only the error name on failure", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const planted = "PLANTED-SECRET-MESSAGE-9f8e7d";
+    mocks.dbError = new Error(`db exploded ${planted}`);
+    const res = await callGet(SCAN_ID, OWNER_TOKEN);
+    expect(res.status).toBe(500);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledWith("report_route_failed", { name: "Error" });
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(planted);
+    errorSpy.mockRestore();
   });
 
   it("returns a generic 500 on database failure", async () => {
