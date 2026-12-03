@@ -184,3 +184,13 @@
 | Token usage and findings writes have SEPARATE try/catch (`writeTokenUsage`); token columns written whenever `aiAttempted`, left NULL when no AI request was made; `usageUnavailable` flag when the provider reports no usage | Root cause of NULL `ai_*_tokens`: the token update sat inside the findings-write try AFTER `db.batch`, so the enum-failing batch skipped it entirely even though Gemini was called |
 | `normalizeTokenUsage` accepts both `inputTokens`/`outputTokens` and `promptTokens`/`completionTokens`, coerces non-finite/negative/non-number to 0, accumulates across ALL attempts (429 retries and validation retries) | AI SDK v7 `LanguageModelUsage` fields are `number \| undefined`; provider usage shape varies; never invent numbers |
 | Explain step emits fixed-shape `console.info("explain", { aiUsed, explained, inputTokens, outputTokens, usageUnavailable })` | Counts only — no finding text, ids, or URLs |
+
+## 2026-12-03 — Report route hardening
+
+| Decision | Reason |
+|---|---|
+| `buildReportPayload` takes a discriminated union on `unlocked`; the locked variant's finding type has no `whyItMatters`/`suggestedFix`/`effort`/`evidenceRedacted`/`location` | Defense in depth: the locked branch cannot emit detail fields even by accident; a compile-time test (`report-locked-types.test-d.ts`) fails the build if the type ever gains them |
+| The route decides lock state BEFORE the findings query and selects only the 7 allowed columns for locked scans; unlocked scans get the full 12; both `.limit(500)` | A locked scan never reads explanation/evidence/location data from the DB at all |
+| `queued`/`running` → 409 `not_ready`, `failed` → 409 `scan_failed`, both after the ownership check with `no-store` | Distinct client-visible states without leaking scan existence |
+| Route catch logs `console.error("report_route_failed", { name })` — error name only | Fixed-shape failure visibility; messages/stacks/SQL/ids/URLs never logged |
+| `isReportUnlockedAll()` in `lib/env.ts`: true ONLY for exact `"1"`; warns once per process in production | `"true"`/`"0"`/empty must not unlock; the switch bypasses the paywall for every report and is intended for demos only until payments exist |

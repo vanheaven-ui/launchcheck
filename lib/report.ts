@@ -22,7 +22,13 @@ export type ReportScanInput = {
   repoUrl: string | null;
 };
 
-export type ReportFindingInput = {
+/**
+ * The columns a LOCKED report is allowed to read. Deliberately excludes
+ * whyItMatters, suggestedFix, effort, evidenceRedacted and location so the
+ * locked branch cannot leak detail fields even by accident — the route
+ * selects exactly this set for locked scans.
+ */
+export type LockedReportFindingInput = {
   id: string;
   checkId: string;
   category: Category;
@@ -30,12 +36,32 @@ export type ReportFindingInput = {
   confidence: Confidence;
   title: string;
   plainTitle: string | null;
+};
+
+export type ReportFindingInput = LockedReportFindingInput & {
   whyItMatters: string | null;
   suggestedFix: string | null;
   effort: string | null;
   evidenceRedacted: string;
   location: string | null;
 };
+
+/**
+ * Discriminated on `unlocked`: the locked variant only accepts rows without
+ * detail fields, so code that tries to emit them in the locked branch fails
+ * typechecking.
+ */
+export type BuildReportPayloadInput =
+  | {
+      scan: ReportScanInput;
+      unlocked: true;
+      findings: readonly ReportFindingInput[];
+    }
+  | {
+      scan: ReportScanInput;
+      unlocked: false;
+      findings: readonly LockedReportFindingInput[];
+    };
 
 export type ReportPayload = {
   id: string;
@@ -51,7 +77,14 @@ export type ReportPayload = {
 const CONFIDENCE_RANK: Record<Confidence, number> = { high: 0, medium: 1, low: 2 };
 const LOCKED_FINDINGS_LIMIT = 3;
 
-function sortFindings(findings: readonly ReportFindingInput[]): ReportFindingInput[] {
+type SortableFinding = {
+  id: string;
+  checkId: string;
+  severity: Severity;
+  confidence: Confidence;
+};
+
+function sortFindings<T extends SortableFinding>(findings: readonly T[]): T[] {
   return [...findings].sort((a, b) => {
     const bySeverity = severityRank(a.severity) - severityRank(b.severity);
     if (bySeverity !== 0) {
@@ -117,12 +150,8 @@ function resolveExplanation(finding: ReportFindingInput): FallbackExplanation {
   });
 }
 
-export function buildReportPayload(input: {
-  scan: ReportScanInput;
-  findings: readonly ReportFindingInput[];
-  unlocked: boolean;
-}): ReportPayload {
-  const { scan, unlocked } = input;
+export function buildReportPayload(input: BuildReportPayloadInput): ReportPayload {
+  const { scan } = input;
   const sorted = sortFindings(input.findings);
   const targets: { site?: string; repo?: string } = {};
   const site = siteHostname(scan.siteUrl);
@@ -142,12 +171,12 @@ export function buildReportPayload(input: {
     targets,
   };
 
-  if (unlocked) {
+  if (input.unlocked) {
     return {
       ...base,
       locked: false,
       lockedCount: 0,
-      findings: sorted.map((finding) => ({
+      findings: sortFindings(input.findings).map((finding) => ({
         id: finding.id,
         severity: finding.severity,
         confidence: finding.confidence,
@@ -161,6 +190,8 @@ export function buildReportPayload(input: {
     };
   }
 
+  // input.findings is narrowed to LockedReportFindingInput[] here: detail
+  // fields are not even present on the type, let alone selectable.
   const nonInfo = sorted.filter((finding) => finding.severity !== "info");
   const shown = nonInfo.slice(0, LOCKED_FINDINGS_LIMIT);
   return {
