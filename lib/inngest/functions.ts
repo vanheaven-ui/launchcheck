@@ -1,10 +1,13 @@
 import { eq } from "drizzle-orm";
 import { NonRetriableError } from "inngest";
 import { z } from "zod";
+import { createAiBudget } from "@/lib/ai/budget";
+import { explainFindings } from "@/lib/ai/explain";
 import { getDb } from "@/lib/db";
-import { scans } from "@/lib/db/schema";
+import { findings, scans } from "@/lib/db/schema";
 import { getEnv } from "@/lib/env";
 import { inngest } from "@/lib/inngest/client";
+import { writeFindingExplanations, writeTokenUsage } from "@/lib/inngest/write-explanations";
 import { productionFetcher } from "@/lib/scanner/fetcher";
 import { createOctokitGithubClient } from "@/lib/scanner/github";
 import { createOsvClient } from "@/lib/scanner/osv";
@@ -14,6 +17,7 @@ import { runSiteScan } from "@/lib/scanner/scan-site";
 import { STEP } from "@/lib/scanner/steps";
 import { validateTargetUrl } from "@/lib/scanner/url-validation";
 import { repoUrlField } from "@/lib/scanner/validation";
+import { computeScore } from "@/lib/scoring";
 
 const scanRequestedEvent = z.object({
   name: z.literal("scan/requested"),
@@ -157,6 +161,75 @@ export const scanRun = inngest.createFunction(
         return { findingCount: result.findings.length };
       });
     }
+
+    // Score every persisted finding and store score + grade on the scan.
+    await step.run(STEP.score, async () => {
+      await setScanStep(db, scanId, STEP.score);
+      const rows = await db
+        .select({
+          checkId: findings.checkId,
+          severity: findings.severity,
+          confidence: findings.confidence,
+        })
+        .from(findings)
+        .where(eq(findings.scanId, scanId));
+      const { score, grade } = computeScore(rows);
+      await db.update(scans).set({ score, grade }).where(eq(scans.id, scanId));
+      return { score };
+    });
+
+    // Write plain-English explanations. AI problems are handled inside
+    // explainFindings (fallbacks); a failed explanation WRITE is logged and
+    // reported via writeFailed but never fails the scan — the report API
+    // recomputes missing explanation fields with fallbacks at read time.
+    await step.run(STEP.explain, async () => {
+      await setScanStep(db, scanId, STEP.explain);
+      const rows = await db
+        .select({
+          id: findings.id,
+          checkId: findings.checkId,
+          severity: findings.severity,
+          confidence: findings.confidence,
+          title: findings.title,
+          evidenceRedacted: findings.evidenceRedacted,
+        })
+        .from(findings)
+        .where(eq(findings.scanId, scanId));
+
+      const outcome = await explainFindings({
+        findings: rows.map((row) => ({
+          id: row.id,
+          checkId: row.checkId,
+          severity: row.severity,
+          confidence: row.confidence,
+          title: row.title,
+          evidence: row.evidenceRedacted,
+        })),
+        budget: createAiBudget(),
+      });
+
+      // Findings write and token-usage write are independent: each has its
+      // own try/catch inside the helpers so one failing cannot lose the other
+      // or fail the scan.
+      const { writeFailed } = await writeFindingExplanations(db, outcome.results);
+      const { writeFailed: tokensWriteFailed } = await writeTokenUsage(db, scanId, outcome);
+
+      console.info("explain", {
+        aiUsed: outcome.aiUsed,
+        explained: outcome.results.length,
+        inputTokens: outcome.usage.inputTokens,
+        outputTokens: outcome.usage.outputTokens,
+        usageUnavailable: outcome.usageUnavailable,
+      });
+
+      return {
+        explained: outcome.results.length,
+        aiUsed: outcome.aiUsed,
+        writeFailed,
+        tokensWriteFailed,
+        usageUnavailable: outcome.usageUnavailable,
+      };
+    });
 
     await step.run(STEP.finalize, async () => {
       await setScanStep(db, scanId, STEP.finalize);

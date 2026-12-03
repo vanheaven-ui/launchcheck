@@ -172,3 +172,15 @@
 | `validateScanInput` reports all field errors at once and returns normalized URLs (null for the unused mode); mode-mismatch is a form-level `mode_mismatch` error | One submit should surface every problem; stored/deduped values are always the normalized spelling |
 | POST returns `{ error: "invalid_request", fields }` with `Cache-Control: no-store` and never echoes input; enqueue failure is 503 `enqueue_failed` + `Retry-After: 30` (row marked failed) | Calm, specific UX; no user input reflected in error bodies |
 - `buildScanPayload` (lib/scan-payload.ts) is the single place that blanks the unused mode's field; the form validates and sends the same object, so a stale react-hook-form value from an unmounted input can never trigger `mode_mismatch`. Server-side, a whitespace-only unused field counts as absent while real content still yields `mode_mismatch`.
+
+## 2026-12-03 — Effort enum fix, non-fatal explanation writes, token usage
+
+| Decision | Reason |
+|---|---|
+| `lib/effort.ts` is the single source for effort labels; `toDbEffort`/`fromDbEffort` map app labels to `finding_effort` enum values | A live scan failed with `NeonDbError: invalid input value for enum finding_effort: "1 hour"` — mocks cannot enforce pg enums, so the mismatch was invisible to tests |
+| `finding_effort` enum replaced via type-swap migration `0002` (4 labels), not `ALTER TYPE ... ADD VALUE` | The old enum `('low','medium','high')` cannot represent four distinct levels one-to-one; ADD VALUE would leave 7 values and break the guard test's set equality |
+| Guard tests in `tests/unit/effort.test.ts` compare every app-side value list (effort, severity, confidence, category, scan status) against `pgEnum.enumValues` | Next app/DB enum drift fails `pnpm test` instead of a live scan |
+| Explanation writes are non-fatal: `writeFindingExplanations` catches any DB error, logs only the error name, returns `writeFailed`; `buildReportPayload` recomputes missing explanation fields via `fallbackExplanation` at read time | Scans created before the fix or with failed writes still produce complete reports |
+| Token usage and findings writes have SEPARATE try/catch (`writeTokenUsage`); token columns written whenever `aiAttempted`, left NULL when no AI request was made; `usageUnavailable` flag when the provider reports no usage | Root cause of NULL `ai_*_tokens`: the token update sat inside the findings-write try AFTER `db.batch`, so the enum-failing batch skipped it entirely even though Gemini was called |
+| `normalizeTokenUsage` accepts both `inputTokens`/`outputTokens` and `promptTokens`/`completionTokens`, coerces non-finite/negative/non-number to 0, accumulates across ALL attempts (429 retries and validation retries) | AI SDK v7 `LanguageModelUsage` fields are `number \| undefined`; provider usage shape varies; never invent numbers |
+| Explain step emits fixed-shape `console.info("explain", { aiUsed, explained, inputTokens, outputTokens, usageUnavailable })` | Counts only — no finding text, ids, or URLs |

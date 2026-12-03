@@ -1,17 +1,42 @@
 import { describe, expect, it } from "vitest";
 import { SCAN_STEPS, STEP, stepStates, stepsForMode } from "@/lib/scanner/steps";
 
-const SITE_STEP_IDS = ["queued", STEP.validate, STEP.running, STEP.scanSite, STEP.finalize];
-const REPO_STEP_IDS = ["queued", STEP.validate, STEP.running, STEP.scanRepo, STEP.finalize];
+const SITE_STEP_IDS = [
+  "queued",
+  STEP.validate,
+  STEP.running,
+  STEP.scanSite,
+  STEP.score,
+  STEP.explain,
+  STEP.finalize,
+];
+const REPO_STEP_IDS = [
+  "queued",
+  STEP.validate,
+  STEP.running,
+  STEP.scanRepo,
+  STEP.score,
+  STEP.explain,
+  STEP.finalize,
+];
 const BOTH_STEP_IDS = [
   "queued",
   STEP.validate,
   STEP.running,
   STEP.scanSite,
   STEP.scanRepo,
+  STEP.score,
+  STEP.explain,
   STEP.finalize,
 ];
-const ALWAYS_STEP_IDS = ["queued", STEP.validate, STEP.running, STEP.finalize];
+const ALWAYS_STEP_IDS = [
+  "queued",
+  STEP.validate,
+  STEP.running,
+  STEP.score,
+  STEP.explain,
+  STEP.finalize,
+];
 
 describe("stepsForMode", () => {
   it("returns the site scan steps for site mode", () => {
@@ -67,6 +92,8 @@ describe("stepStates", () => {
       "pending",
       "pending",
       "pending",
+      "pending",
+      "pending",
     ]);
   });
 
@@ -74,6 +101,8 @@ describe("stepStates", () => {
     expect(stepStates(steps, { status: "queued", step: STEP.validate })).toEqual([
       "done",
       "active",
+      "pending",
+      "pending",
       "pending",
       "pending",
       "pending",
@@ -87,6 +116,8 @@ describe("stepStates", () => {
       "active",
       "pending",
       "pending",
+      "pending",
+      "pending",
     ]);
     expect(stepStates(steps, { status: "running", step: STEP.scanSite })).toEqual([
       "done",
@@ -94,8 +125,12 @@ describe("stepStates", () => {
       "done",
       "active",
       "pending",
+      "pending",
+      "pending",
     ]);
     expect(stepStates(steps, { status: "running", step: STEP.finalize })).toEqual([
+      "done",
+      "done",
       "done",
       "done",
       "done",
@@ -117,6 +152,8 @@ describe("stepStates", () => {
         "done",
         "done",
         "done",
+        "done",
+        "done",
       ]);
     }
   });
@@ -127,6 +164,8 @@ describe("stepStates", () => {
       "done",
       "done",
       "failed",
+      "pending",
+      "pending",
       "pending",
     ]);
   });

@@ -15,6 +15,13 @@
       "when": 1794394069438,
       "tag": "0001_anon_token_hash_step",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796219564958,
+      "tag": "0002_finding_effort_labels",
+      "breakpoints": true
     }
   ]
 }

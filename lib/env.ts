@@ -27,8 +27,9 @@ const envSchema = z
     AI_MODEL: optionalString,
     AI_DAILY_CALL_LIMIT: z.preprocess(
       (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
-      z.coerce.number().int().positive().optional(),
+      z.coerce.number().int().min(1).max(10_000).optional(),
     ),
+    REPORT_UNLOCK_ALL: optionalString,
 
     UPSTASH_REDIS_REST_URL: optionalUrl,
     UPSTASH_REDIS_REST_TOKEN: optionalString,

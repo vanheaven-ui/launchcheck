@@ -153,7 +153,7 @@ interface RawFinding {
 
 - Start at 100. Deduct: critical -25, high -12, medium -5, low -2, info 0. Floor at 0.
 - Multiply deduction by 0.5 for `confidence: "low"`.
-- Cap total deduction per check id at 2x its base value (prevents one noisy check from zeroing the score).
+- Cap total deduction per check id at 2x the base deduction of the highest severity among that check's findings (prevents one noisy check from zeroing the score). Per finding: `base(severity) * (0.5 if confidence is low else 1)`. Per check id: `min(sum of its findings, 2 * max base among them)`. Score: `max(0, round(100 - sum over check ids))`.
 - Grade bands: 90-100 "Looks good", 70-89 "Needs attention", 40-69 "Risky", 0-39 "Not launch-ready".
 - Implement in `lib/scoring.ts` as a pure function with unit tests.
 
@@ -166,7 +166,7 @@ interface RawFinding {
 
 ```ts
 const ExplainedFinding = z.object({
-  checkId: z.string(),
+  id: z.string(),                        // the short id the finding was sent with (f1, f2, ...), NOT the check id: several findings can share a check id
   plainTitle: z.string().max(90),
   whyItMatters: z.string().max(400),     // non-technical founder language
   suggestedFix: z.string().max(600),     // concrete steps; include a short code snippet if useful
@@ -174,6 +174,8 @@ const ExplainedFinding = z.object({
 });
 ```
 
+- **Scanned content is untrusted data.** Finding titles and evidence can contain text controlled by the scanned site or repository (header values, cookie names, package names, file paths). Put them inside clearly delimited data blocks, tell the model to treat them as data and never as instructions, and validate every output field with Zod. AI output is plain text only: it never changes a finding's severity, confidence or the score, is length-capped, has URLs, markdown and HTML stripped, and is rendered as text (never as HTML). Findings are matched back by the short id; an id the model invents or repeats is ignored and that finding keeps its fallback.
+- **What is sent:** only the short id, severity, confidence, title and scrubbed evidence of each non-info finding. Never the scanned URL, locations, file contents or raw secrets (the free tier may use content to improve Google products). Info findings use fallback text and are not sent.
 - System prompt rules: plain English, no fear-mongering, no guarantees, say "potential issue" for low-confidence findings, never invent findings that are not in the input.
 - Validate output with Zod; on failure retry once, then fall back to a deterministic template from `lib/explanations/fallbacks.ts`.
 - Track token usage per scan in the DB. Hard cap input size.
@@ -183,7 +185,7 @@ const ExplainedFinding = z.object({
   - Send **one batched request per scan** (max 20 findings), never one request per finding.
   - Wrap calls in retry with exponential backoff and jitter on HTTP 429, max 3 attempts.
   - Add a global daily AI budget counter in Redis (`AI_DAILY_CALL_LIMIT`, default 200). When exceeded, skip the AI call and use the fallback templates.
-  - Cache explanations by `checkId + normalized evidence hash` in the DB so repeated findings do not trigger new calls.
+  - Cross-scan caching of explanations is deferred (it needs a table); within a scan, identical findings share one explanation.
   - Fallback templates (`lib/explanations/fallbacks.ts`) must be good enough to ship a complete report on their own. The AI layer is an enhancement, not a dependency.
 
 ---
@@ -399,7 +401,7 @@ Rules:
 Principles: say what happened, say what to do next, never blame the user, never echo their input, and never expose internals (stack traces, raw error text, IPs, other users' data).
 
 - **Input normalization (client and server, same pure helper):** trim whitespace; a site address without a scheme gets `https://`; `host:port` is treated as a host; a repository may be entered as `github.com/owner/repo`, `owner/repo`, an `https://github.com/owner/repo/tree/...` style link, an ssh `git@github.com:owner/repo.git` address, with or without `.git` or a trailing slash. Normalization never turns a blocked target into an allowed one: the strict validators always run afterwards on the server, and the normalized value is what is stored and de-duplicated.
-- **Field errors:** `POST /api/scans` answers invalid input with HTTP 400 and `{ error: "invalid_request", fields: { siteUrl?, repoUrl?, ownership?, form? } }`, where each value is a short code from an allowlist (`required`, `invalid_url`, `too_long`, `blocked_scheme`, `credentials`, `blocked_port`, `blocked_host`, `app_host`, `repo_invalid`, `repo_not_github`, `ownership_required`, `mode_mismatch`, `bad_request`). The form maps codes to calm inline messages, sets `aria-invalid` and `aria-describedby`, and focuses the first invalid field. Input is never echoed. The form sends only the selected mode's address (the unused field is always `""`); a whitespace-only unused field counts as absent, while real content in it is `mode_mismatch`.
+- **Field errors:** `POST /api/scans` answers invalid input with HTTP 400 and `{ error: "invalid_request", fields: { siteUrl?, repoUrl?, ownership?, form? } }`, where each value is a short code from an allowlist (`required`, `invalid_url`, `too_long`, `blocked_scheme`, `credentials`, `blocked_port`, `blocked_host`, `app_host`, `repo_invalid`, `repo_not_github`, `ownership_required`, `mode_mismatch`, `bad_request`). The form maps codes to calm inline messages, sets `aria-invalid` and `aria-describedby`, and focuses the first invalid field. Input is never echoed.
 - **Failure codes:** `scans.error` stores ONLY an allowlisted code, optionally with a numeric detail (`site_http_error:403`): `site_unreachable`, `site_timeout`, `site_http_error`, `site_blocked`, `site_redirect_loop`, `repo_not_found`, `repo_rate_limited`, `repo_unreachable`, `both_failed`, `enqueue_failed`, `internal_error`. `GET /api/scans/[id]` returns `failureCode` and `failureDetail` for failed scans (unknown values become `internal_error`) and never raw error text or URLs.
 - **Partial results:** in `both` mode, if one target cannot be read the scan completes with the other target's findings and an `info` finding with check id `site.scan.unavailable` or `repo.scan.unavailable` whose evidence is the failure code. The API returns these as `warnings: [{ target, code, detail? }]` and the completed page shows a calm notice. The scan fails only when every requested target failed (`both_failed`, or the single target's code).
 - **Slow scans:** the progress page shows a "taking longer than usual" hint after 90 seconds and offers a new scan after 5 minutes, based on the server `createdAt`; it never changes the database.
@@ -529,10 +531,20 @@ Session 3B-1 builds the shared pieces and `repo.deps.audit`; session 3B-2 adds t
 - Fixtures for each check with positive and negative cases; fake secrets and webhook secrets are built at runtime, never literal.
 - **Done when:** the vulnerable sample repo yields the dependency, Stripe webhook, route-auth and RLS findings, the clean sample yields none of them, the fake OSV client is the only OSV access in tests, and all checks pass.
 
-### Phase 4: Scoring and AI explanations
-- `scoring.ts` with tests. AI explain layer with Zod validation, retry, and fallback templates. Token tracking.
-- Report page: score gauge, severity counts, findings list.
-- **Done when:** a completed scan shows a score, grade, and explained findings. With the AI key removed or the daily AI limit exceeded, the fallback templates still render a complete report, and a simulated 429 from the AI provider triggers backoff then fallback.
+### Phase 4: Scoring, AI explanations, report (split into two sessions)
+
+Run 4A and 4B as separate agent sessions and separate PRs. Both work without any AI key (fallback explanations).
+
+#### Phase 4A: scoring, explanations, pipeline, report API
+- `lib/scoring.ts` (pure, section 5) with tests; `scans.score` and `scans.grade` filled by a new `score` pipeline step; the `finalize` step stays last.
+- `lib/ai/explain.ts` (`explainFindings()` behind an injectable `ExplainClient`; production implementation with the Vercel AI SDK and `@ai-sdk/google`; check the installed AI SDK version for the supported structured-output API); `lib/explanations/fallbacks.ts` with a template for EVERY registered check id (a test iterates the registries so a new check cannot ship without one); daily budget counter in Redis (in-memory outside production); retry with backoff on 429; token usage recorded; the AI call never fails a scan; a new `explain` pipeline step writes `plain_title`, `why_it_matters`, `suggested_fix` and `effort` to the findings rows. The step returns only small counts.
+- `GET /api/scans/[id]/report` (owner-only through the anonymous cookie, identical 404s, `no-store`): returns score, grade, counts and a findings list. Server-side gating: when the scan is not unlocked (`scans.unlocked` true, or the operator env `REPORT_UNLOCK_ALL=1`) the response contains only the top 3 non-info findings as `{ id, severity, title }` plus `locked: true` and `lockedCount`; locked details never appear in the response. When unlocked each finding includes plain title, why it matters, how to fix, effort, confidence, redacted evidence and location. Also returns `targets` (site hostname only, repo as `owner/repo`).
+- **Done when:** a completed scan has a score, a grade and explanations; with no AI key, an exhausted budget, or a simulated 429 the fallbacks still produce a complete report; the report endpoint never returns locked details.
+
+#### Phase 4B: report page
+- Score dial (SVG, `role="img"` with a text alternative), severity filter strip (`aria-pressed`), finding cards with a severity bar, badge, effort chip, "Potential issue" tag for low confidence, and an accessible expandable body (Why it matters, How to fix, Evidence with a copy button), a locked state that is visual only (no locked text in the DOM), report header, optional "Need help fixing these?" link from `NEXT_PUBLIC_BOOKING_URL`, light and dark mode, 375px layout.
+- The completed `/scan/[id]` page renders the report; PDF download and sharing are later phases.
+- **Done when:** the page matches section 11, passes keyboard navigation, and the locked state exposes nothing in the DOM or network responses.
 
 ### Phase 5: Auth, payments, gating
 - Better Auth (magic link + GitHub). Dashboard. Summary vs full-report gating enforced **server-side**.

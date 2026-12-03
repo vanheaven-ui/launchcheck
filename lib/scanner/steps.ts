@@ -17,6 +17,8 @@ export const STEP = {
   running: "mark-running",
   scanSite: "scan-site",
   scanRepo: "scan-repo",
+  score: "score",
+  explain: "explain",
   finalize: "finalize",
 } as const;
 
@@ -33,6 +35,8 @@ export const SCAN_STEPS: readonly ScanStepDef[] = [
   { id: STEP.running, label: "Starting the scan", appliesTo: "always" },
   { id: STEP.scanSite, label: "Scanning your site", appliesTo: "site" },
   { id: STEP.scanRepo, label: "Reading your repository", appliesTo: "repo" },
+  { id: STEP.score, label: "Scoring", appliesTo: "always" },
+  { id: STEP.explain, label: "Writing explanations", appliesTo: "always" },
   { id: STEP.finalize, label: "Wrapping up", appliesTo: "always" },
 ];
 

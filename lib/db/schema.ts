@@ -28,7 +28,12 @@ export const findingSeverityEnum = pgEnum("finding_severity", [
 
 export const findingConfidenceEnum = pgEnum("finding_confidence", ["high", "medium", "low"]);
 
-export const findingEffortEnum = pgEnum("finding_effort", ["low", "medium", "high"]);
+export const findingEffortEnum = pgEnum("finding_effort", [
+  "5 min",
+  "1 hour",
+  "half day",
+  "1+ day",
+]);
 
 export const paymentStatusEnum = pgEnum("payment_status", [
   "pending",
